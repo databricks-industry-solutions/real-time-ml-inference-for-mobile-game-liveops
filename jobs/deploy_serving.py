@@ -2,7 +2,7 @@
 
 The `champion` alias is set by register_model as the promotion step; this task
 resolves it (single source of truth) and deploys that exact version to the
-real-time endpoint (provisioned concurrency, no cold start). Run after the
+real-time endpoint (provisioned concurrency, scale to zero). Run after the
 training job has registered a model.
 """
 

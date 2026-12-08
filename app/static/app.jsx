@@ -480,16 +480,23 @@ function App() {
   const [shareSeries, setShareSeries] = useState([]);
   const [tab, setTab] = useState("board");
   const [connDown, setConnDown] = useState(false);
+  // True while the backend is waking the serving endpoint from scale-to-zero.
+  const [waking, setWaking] = useState(false);
 
   useEffect(() => {
     fetch("/api/run").then(r => r.json()).then(setRun).catch(() => {});
     // Poll the global board snapshot every second. The server holds the full window;
     // we ask for a recent sample large enough that offer-filtering finds matches (the
     // Feed renders only the first ~40).
+    // This poll is also the server's "someone is watching" signal: the backend only
+    // scores logins while it sees it. A hidden tab stops polling (here and in the
+    // other poll loops) so a forgotten background tab cannot keep the scorer, and
+    // with it the serving endpoint, running.
     let alive = true;
     let emptyPolls = 0;
-    const poll = () => fetch("/api/board?recent=200").then(r => r.json()).then(d => {
+    const poll = () => document.hidden || fetch("/api/board?recent=200").then(r => r.json()).then(d => {
       if (!alive) return;
+      setWaking(!!d.waking);
       setAgg({
         count: d.count, rate: d.rate,
         offers: d.offers || {}, segments: d.segments || {}, latest: d.latest,
@@ -513,7 +520,7 @@ function App() {
   // which tab is showing.
   useEffect(() => {
     let alive = true;
-    const poll = () => fetch("/api/metrics").then(r => r.json()).then(d => {
+    const poll = () => document.hidden || fetch("/api/metrics").then(r => r.json()).then(d => {
       if (!alive) return;
       setOps(d);
       // Chart the CLIENT-side p50/p95/p99 (the app's own round-trip): always live,
@@ -566,7 +573,7 @@ function App() {
     let alive = true;
     let inFlight = false;
     const poll = () => {
-      if (inFlight) return;
+      if (inFlight || document.hidden) return;
       inFlight = true;
       fetch("/api/player/" + encodeURIComponent(selectedId))
         .then(r => r.json())
@@ -598,7 +605,9 @@ function App() {
         <div className="brand">
           <h1>Nordfall Offer Recommender</h1>
           <span className="sub">Harvest Haven · live login-driven ranking</span>
-          {connDown && <span className="conn-down" title="No live events; showing last known data">stream idle</span>}
+          {waking
+            ? <span className="conn-down" title="The model endpoint scaled to zero while nobody was watching and is starting up">waking endpoint</span>
+            : connDown && <span className="conn-down" title="No live events; showing last known data">stream idle</span>}
         </div>
         <RunPanel run={run} />
       </div>

@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -153,18 +154,95 @@ async def _rank_event_async(player_id: str, realtime: dict | None = None) -> dic
 _SCORER_WORKERS = 64
 
 
-async def _score_and_record(login: dict) -> None:
+async def _score_and_record(login: dict) -> bool:
     """Score one login (async inference) and record it into the global aggregate.
 
     A failed or timed-out inference comes back with unscored offers; it is dropped
     rather than recorded, so the board never shows a login with no recommendation.
+    Returns whether the login was scored and recorded.
     """
     event = await _rank_event_async(login["player_id"], login)
     chosen = event["chosen_offer"]
     if not chosen or chosen.get("expected_offer_revenue") is None:
-        return
+        return False
     event["source"] = "login-stream"
     aggregate.record(event)
+    return True
+
+
+# Scoring runs only while someone is watching. The browser polls /api/board once a
+# second, so a poll within _VIEWER_IDLE_S means a viewer is present. With no viewer
+# the scorers drop logins instead of calling the endpoint, which is what lets the
+# endpoint scale to zero (35-65 idle minutes observed) rather than serve an unwatched
+# board.
+_VIEWER_IDLE_S = 60.0
+_last_viewer_ts = float("-inf")
+
+# After a pause the endpoint may have scaled to zero and needs minutes to answer
+# again (2-4 measured 2026-12-07/08). Until one call succeeds, a single worker at a
+# time calls it and the rest drop their logins, so a cold start is one retried
+# request instead of _SCORER_WORKERS workers failing (and logging) in a tight loop.
+_WAKE_RETRY_S = 1.0
+_endpoint_warm = False
+_waking = False
+
+# How many of the _SCORER_WORKERS may call the endpoint at once. With scale to zero
+# the endpoint has no warm floor: it wakes at its smallest capacity (4) and rejects
+# anything beyond what it currently provisions with an immediate 429, so workers
+# that ignore that spin at the stream rate (measured 2026-12-07: ~7,700 rejected
+# calls in the 90s after a wake, until autoscaling caught up). The limit starts at
+# the smallest capacity, grows with every scored login and halves on any failure,
+# so the app follows the endpoint's autoscaling instead of running ahead of it.
+_MIN_LIVE_WORKERS = 4.0
+_RAMP_GAIN = 1 / 200  # workers added per scored login
+_PARK_S = 0.1  # how often a worker above the limit rechecks it
+_live_workers = _MIN_LIVE_WORKERS
+
+
+def _adapt_concurrency(scored: bool) -> None:
+    """Grow the live-worker limit after a scored login, halve it after a failure."""
+    global _live_workers
+    if scored:
+        _live_workers = min(_SCORER_WORKERS, _live_workers + _RAMP_GAIN)
+    else:
+        _live_workers = max(_MIN_LIVE_WORKERS, _live_workers / 2)
+
+
+def _viewer_active() -> bool:
+    """Return whether a browser polled the board within the last _VIEWER_IDLE_S."""
+    return time.monotonic() - _last_viewer_ts < _VIEWER_IDLE_S
+
+
+async def _wake_endpoint(login: dict) -> None:
+    """Send the one call allowed while the endpoint is cold.
+
+    Marks the endpoint warm if it answers; otherwise waits _WAKE_RETRY_S so the next
+    attempt is not immediate.
+    """
+    global _endpoint_warm, _waking, _live_workers
+    _waking = True
+    try:
+        if await _score_and_record(login):
+            _endpoint_warm = True
+            _live_workers = _MIN_LIVE_WORKERS
+            logger.info("Scoring resumed: a viewer is present and the endpoint answers")
+        else:
+            await asyncio.sleep(_WAKE_RETRY_S)
+    finally:
+        _waking = False
+
+
+async def _handle_login(login: dict) -> None:
+    """Score a login only while a viewer is present; drop it otherwise."""
+    global _endpoint_warm
+    if not _viewer_active():
+        if _endpoint_warm:
+            logger.info("Scoring paused: no viewer for %.0fs", _VIEWER_IDLE_S)
+        _endpoint_warm = False
+    elif _endpoint_warm:
+        _adapt_concurrency(await _score_and_record(login))
+    elif not _waking:
+        await _wake_endpoint(login)
 
 
 # Bounded hand-off queue between the single Kafka bridge (one thread) and the N
@@ -213,15 +291,25 @@ def _drain_kafka(loop: asyncio.AbstractEventLoop, aq: asyncio.Queue) -> None:
             loop.call_soon_threadsafe(_enqueue_batch, batch)
 
 
-async def _scorer_worker(aq: asyncio.Queue) -> None:
+async def _scorer_worker(aq: asyncio.Queue, worker: int) -> None:
     """One scorer coroutine: await a login from the async queue, score it (awaited
     aiohttp inference -- no thread), record it, forever. N of these overlap N in-flight
     inference calls cheaply on the one event loop. A slow call stalls only itself;
-    the shared bounded queue balances work across all workers. Never dies."""
+    the shared bounded queue balances work across all workers. Never dies.
+
+    With no viewer the login is dropped unscored (see _handle_login); the queue still
+    drains, so the first login scored when a viewer returns is a live one.
+
+    Worker number `worker` only pulls logins while it is below the live-worker limit
+    (see _adapt_concurrency); above it, it parks and leaves the queue to the others.
+    ponytail: a worker already waiting on the queue when the limit drops still takes
+    one more login, so the limit is exceeded by at most one burst."""
     while True:
         try:
-            login = await aq.get()
-            await _score_and_record(login)
+            if worker >= _live_workers:
+                await asyncio.sleep(_PARK_S)
+                continue
+            await _handle_login(await aq.get())
         except Exception as e:
             logger.warning("scorer worker iteration failed: %s", e)
             await asyncio.sleep(1)
@@ -244,8 +332,8 @@ async def _start_scorer() -> None:
     # The single blocking Kafka bridge runs in a thread (not the loop).
     loop.run_in_executor(None, _drain_kafka, loop, _login_aqueue)
     _scorer_tasks = [
-        asyncio.create_task(_scorer_worker(_login_aqueue))
-        for _ in range(_SCORER_WORKERS)
+        asyncio.create_task(_scorer_worker(_login_aqueue, worker))
+        for worker in range(_SCORER_WORKERS)
     ]
     logger.info(
         "Global scorer started: 1 kafka bridge + %d async scorer coroutines",
@@ -275,11 +363,17 @@ async def board(recent: int = 60) -> JSONResponse:
     flag read -- no per-login feature-endpoint lookup. Off-workspace/synthetic logins
     carry no is_bursty flag, so if NOTHING is bursty we fall back to the unfiltered
     feed rather than a blank board.
+
+    This poll is also the viewer-presence signal that keeps the scorer running (see
+    _VIEWER_IDLE_S). `waking` is true while the endpoint is being woken from zero.
     """
+    global _last_viewer_ts
+    _last_viewer_ts = time.monotonic()
     snap = await asyncio.to_thread(aggregate.snapshot, _FEED_SCAN)
     candidates = snap["recent"]
     bursty = [e for e in candidates if e.get("is_bursty")][:recent]
     snap["recent"] = bursty if bursty else candidates[:recent]
+    snap["waking"] = _waking
     return JSONResponse(snap)
 
 

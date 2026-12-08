@@ -315,13 +315,8 @@ async def player_detail(player_id: str) -> JSONResponse:
 
 @app.get("/api/run")
 async def run_panel() -> JSONResponse:
-    """Run panel: model + serving endpoint status."""
-    return JSONResponse(
-        {
-            "endpoint": ENDPOINT_NAME,
-            "model": catalog.model_status(),
-        }
-    )
+    """Run panel: serving endpoint status."""
+    return JSONResponse({"endpoint": ENDPOINT_NAME})
 
 
 @app.get("/api/provenance")

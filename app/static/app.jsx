@@ -191,7 +191,6 @@ function RunPanel({ run }) {
   return (
     <div className="run-panel">
       <span><span className="dot up"></span>Endpoint <b>{run.endpoint}</b></span>
-      <span>Model <b>{run.model.version}</b> ({run.model.mode})</span>
     </div>
   );
 }
@@ -423,12 +422,12 @@ function ServingOps({ m, latHist }) {
           <div className="ops-sub">{ing.window_events.toLocaleString()} in the last {m ? Math.round(m.window_s) : 60}s · uptime {m ? Math.round(m.uptime_s) : 0}s</div>
         </div>
         <div className="card ops-panel">
-          <h2>Model inference <span className="agg-hint">offer-ranker-rt · round-trip latency</span></h2>
-          <div className="ops-endpoint">{ep && ep.name}</div>
+          <h2>Model inference <span className="agg-hint">round-trip latency</span></h2>
           <div className="lat-chart-wrap">
             <span className="lat-yaxis-label">latency (ms)</span>
             <LatencyChart hists={latHist} />
           </div>
+          {/* One grid for both rows so each percentile sits in the same column. */}
           <div className="lat-legend">
             <span className="lat-leg-label">client-side</span>
             {_LAT_SERIES.map((s) => (
@@ -437,15 +436,18 @@ function ServingOps({ m, latHist }) {
                 {s.key} <b>{l[s.key]}ms</b>
               </span>
             ))}
+            {platReady && (
+              <React.Fragment>
+                <span className="lat-leg-label">server-side</span>
+                {['p50', 'p90', 'p99'].map((key) => (
+                  <span className="lat-leg" key={key}>
+                    <span className="lat-swatch"></span>
+                    {key} <b>{Math.round(plat[key])}ms</b>
+                  </span>
+                ))}
+              </React.Fragment>
+            )}
           </div>
-          {platReady && (
-            <div className="lat-legend lat-legend-server">
-              <span className="lat-leg-label">server-side</span>
-              <span className="lat-leg">p50 <b>{Math.round(plat.p50)}ms</b></span>
-              <span className="lat-leg">p90 <b>{Math.round(plat.p90)}ms</b></span>
-              <span className="lat-leg">p99 <b>{Math.round(plat.p99)}ms</b></span>
-            </div>
-          )}
           {idle && <div className="ops-sub">no inference calls yet</div>}
         </div>
       </div>

@@ -177,14 +177,6 @@ def feature_split(player_id: str) -> dict:
     }
 
 
-def model_status() -> dict:
-    """Return model/run metadata for the run panel."""
-    return {
-        "version": os.environ.get("RECO_MODEL_VERSION", "dev"),
-        "mode": "databricks" if _on_databricks() else "local-demo",
-    }
-
-
 _PROVENANCE_CACHE: dict | None = None
 
 

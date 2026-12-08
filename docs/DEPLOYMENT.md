@@ -132,6 +132,13 @@ To ship app code changes without touching scope ACLs, use
   `BUNDLE_VAR_login_rate` below that (default 150) to avoid 429s. The limit is shared by
   every non-route-optimized endpoint in the workspace, including the drill-down's
   Feature Serving calls.
+- `offer-ranker-rt` scales to zero when idle (documented as 30 minutes without a
+  request; 35 to 65 minutes observed). The app calls it only while a browser has the
+  board open (a `/api/board` poll in the last 60 seconds; hidden tabs stop polling), so
+  a deployment nobody is watching stops paying for the endpoint. The first viewer after
+  that sees a "waking endpoint" badge while it cold-starts, which took 2 to 4 minutes
+  in testing. Scale to zero forces `min_provisioned_concurrency: 0`, so the app ramps
+  its own concurrency after a wake instead of relying on a warm floor.
 - The model signature expects `event_ts` as a tz-naive timestamp; the app normalizes the
   producer's ISO-8601 `Z` timestamps before scoring.
 - Serverless GPU capacity is acquired on demand. A fresh workspace may wait on "Waiting

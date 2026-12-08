@@ -4,8 +4,9 @@ Registration uses `fe.log_model(training_set=...)` so the served model
 auto-resolves offline + real-time feature lookups by `player_id` from the
 Lakebase online store: the app sends only the entity key + candidate offers.
 
-One real-time endpoint (shop-open path): `min_provisioned_concurrency > 0` so
-there is no scale-to-zero cold start on the interactive path.
+One real-time endpoint (shop-open path) on a provisioned-concurrency band. It
+scales to zero when idle (35-65 minutes observed); the app only calls it while a
+viewer has the board open, so an unwatched deployment costs nothing here.
 """
 
 from __future__ import annotations
@@ -244,22 +245,29 @@ def _enable_ai_gateway(endpoint: str, uc: UCConfig) -> None:
 
 
 def deploy_realtime(registered_model: str, version: str, uc: UCConfig) -> None:
-    """Deploy the interactive endpoint with provisioned (non-zero) concurrency,
-    then enable AI Gateway (usage tracking + inference tables) on it."""
+    """Deploy the interactive endpoint on a provisioned-concurrency band that scales
+    to zero when idle, then enable AI Gateway on it."""
     entity = _served_entity(registered_model, version)
     # Provisioned concurrency and workload_size are mutually exclusive (the API
-    # rejects both). Provisioned concurrency is what gives the no-cold-start
-    # interactive path, so set it and omit workload_size.
+    # rejects both), so set the band and omit workload_size.
+    # SCALE TO ZERO: with no requests the endpoint drops to zero compute (documented
+    # as 30 minutes; 35-65 observed, since it first steps capacity down). The next
+    # request cold-starts it: 2-4 minutes measured for this model (2026-12-07/08).
+    # The app calls the endpoint only while a viewer has the board open and wakes it
+    # with one call at a time (app/app.py, _VIEWER_IDLE_S and _wake_endpoint).
     # AUTOSCALING BAND (not a hardcoded fixed capacity). Provisioned concurrency
     # autoscales BETWEEN min and max on real traffic signals: horizontal scale-up
     # decisions every ~5s over the trailing 20s (10->10K QPS in <60s), scale-down
     # every ~5min (conservative), vertical per-replica adjust every ~30s. Setting
     # min==max would PIN it and defeat autoscaling, so we set a band.
-    #   min=16: a warm floor (concurrency is a multiple of 4) so the interactive board
-    #     never cold-starts (min>0 is the no-cold-start contract). Measured 2026-11-09 on
-    #     Azure, route-optimized at 150 logins/sec: a floor of 4 never scaled up and 429'd
-    #     ~21% of calls (route-opt has no proxy to queue them), with ~113ms mean server
-    #     latency from in-container queueing. 16 clears the board's in-flight burst.
+    #   min=0: required by scale to zero (the API rejects any other floor: "Minimum
+    #     Provisioned Concurrency must be 0 if scale-to-zero is enabled"), so there is
+    #     no warm floor and the autoscaler sizes the endpoint from traffic alone.
+    #     Measured 2026-12-07 on Azure, route-optimized at 150 logins/sec: it settled
+    #     at ~34 provisioned concurrency with zero 4xx over ~54,000 calls (client p50
+    #     37ms, p99 110ms). A 2026-11-09 run with a floor of 4 had 429'd ~21% of calls
+    #     without scaling up; that did not reproduce here, but it is the first thing
+    #     to check if the board starts dropping logins.
     #   max=128: a generous ceiling. SIZING (measured 2026-08-01): the endpoint 429s
     #     (bare retry-after, served-model queue backpressure) any in-flight OVER the
     #     current concurrency. By Little's law in_flight = QPS x time_in_system; server
@@ -278,8 +286,8 @@ def deploy_realtime(registered_model: str, version: str, uc: UCConfig) -> None:
     # queries it via serving_endpoints_data_plane.query (route-opt is OAuth-only + a
     # distinct data-plane URL; the SDK handles both transparently for the app SP).
     entity |= {
-        "scale_to_zero_enabled": False,
-        "min_provisioned_concurrency": 16,
+        "scale_to_zero_enabled": True,
+        "min_provisioned_concurrency": 0,
         "max_provisioned_concurrency": 128,
     }
     _deploy_endpoint(ENDPOINT_REALTIME, entity, route_optimized=True)

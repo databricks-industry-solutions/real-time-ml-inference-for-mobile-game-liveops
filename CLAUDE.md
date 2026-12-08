@@ -136,8 +136,14 @@ Serving:
 
 App (`app/`): FastAPI + CDN React (no npm). One background scorer drains the login stream
 into a single in-process aggregate the browser polls (`/api/board`), so the app must stay
-single-replica. Deploy app code with `bundle deploy` then `bundle run
-offer_recommender_console` (`run` alone serves the last-synced files).
+single-replica. The scorer calls `offer-ranker-rt` only while a viewer is present (a
+`/api/board` poll within `_VIEWER_IDLE_S`; hidden tabs stop polling) and the endpoint
+scales to zero when idle (35-65 minutes observed; a 2-4 minute cold start for the next
+viewer), so anything that polls `/api/board` keeps it billing. Scale to zero forces
+`min_provisioned_concurrency: 0`: the scorer's concurrency ramp (`_adapt_concurrency`)
+is what keeps a freshly woken endpoint from 429ing. Deploy app code with `bundle
+deploy` then `bundle run offer_recommender_console` (`run` alone serves the last-synced
+files).
 
 ## Conventions
 
